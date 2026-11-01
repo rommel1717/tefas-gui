@@ -1199,6 +1199,51 @@ def tarihsel_ucuzluk_analizi(sembol: str, fd: pd.DataFrame | None = None, deg: d
 
 
 
+
+def yoy_degisim_yuzde(guncel, onceki) -> float | None:
+    """
+    YoY % = (güncel − önceki) / |önceki| × 100
+
+    Önceki yıl zarar (−), bu yıl kâr (+) → pozitif (iyileşme).
+    Önceki kâr (+), bu yıl zarar (−) → negatif.
+    Klasik (g/o − 1) formülü işaret değişiminde yanıltıcıdır.
+    """
+    try:
+        if guncel is None or onceki is None:
+            return None
+        a = float(guncel)
+        b = float(onceki)
+        if a != a or b != b:  # nan
+            return None
+        if b == 0:
+            if a == 0:
+                return 0.0
+            return None  # sıfır taban tanımsız
+        return round((a - b) / abs(b) * 100.0, 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def yoy_yorum_etiket(guncel, onceki, pct=None) -> str | None:
+    """İşaret değişimi / yön için kısa etiket."""
+    try:
+        if guncel is None or onceki is None:
+            return None
+        a, b = float(guncel), float(onceki)
+        if b < 0 <= a:
+            return "zarardan kâra"
+        if a < 0 <= b:
+            return "kârdan zarara"
+        if pct is not None:
+            if pct >= 20:
+                return "güçlü artış"
+            if pct <= -20:
+                return "sert düşüş"
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def mali_yoy_karsilastirma_df(df: pd.DataFrame, col_labels: list | None = None) -> pd.DataFrame:
     """
     Güncel dönem vs önceki yıl aynı dönem (ör. 2026/9 vs 2025/9).
@@ -1234,9 +1279,7 @@ def mali_yoy_karsilastirma_df(df: pd.DataFrame, col_labels: list | None = None) 
             bf = float(b) if b is not None and b == b else None
         except (TypeError, ValueError):
             bf = None
-        pct = None
-        if af is not None and bf not in (None, 0):
-            pct = round((af / bf - 1.0) * 100.0, 1)
+        pct = yoy_degisim_yuzde(af, bf)
         rows.append({
             "kod": r.get("kod"),
             "kalem": r.get("kalem"),
@@ -1244,7 +1287,22 @@ def mali_yoy_karsilastirma_df(df: pd.DataFrame, col_labels: list | None = None) 
             (yoy_col or "YoY dönem"): bf,
             "YoY %": pct,
         })
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    # Gösterim: tutarlar TR, YoY % TR
+    if not out.empty:
+        for c in out.columns:
+            if c in ("kod", "kalem"):
+                continue
+            if c == "YoY %" or "yoy" in str(c).lower():
+                out[c] = out[c].map(lambda v: tr_num(v, 1) if v is not None and v == v else "—")
+            else:
+                out[c] = out[c].map(
+                    lambda v: (
+                        "—" if v is None or (isinstance(v, float) and v != v)
+                        else (_fmt_tl(v) if abs(float(v)) >= 1 else tr_num(v, 2))
+                    ) if v is not None else "—"
+                )
+    return out
 
 
 def reel_satis_karlilik(isy: dict | None, tufe: float | None = None) -> dict:
@@ -3176,10 +3234,19 @@ def mali_tablo_otomatik_yorum(isy: dict | None, deg: dict | None = None) -> dict
         ("esas_faaliyet_kari", "Faaliyet kârı"),
         ("brut_kar", "Brüt kâr"),
     ):
-        d = _f(_g(key).get("degisim_%"))
+        itg = _g(key)
+        d = _f(itg.get("degisim_%"))
+        if d is None:
+            # yeniden hesap (eski cache formülü)
+            d = yoy_degisim_yuzde(itg.get("deger"), itg.get("onceki_yoy"))
         if d is None:
             continue
-        if d >= 20:
+        et = yoy_yorum_etiket(itg.get("deger"), itg.get("onceki_yoy"), d)
+        if et == "zarardan kâra":
+            olumlu.append(f"**{lab}** YoY **%{tr_num(d,1)}** — **zarardan kâra** ({donem}).")
+        elif et == "kârdan zarara":
+            olumsuz.append(f"**{lab}** YoY **%{tr_num(d,1)}** — **kârdan zarara** ({donem}).")
+        elif d >= 20:
             olumlu.append(f"**{lab}** YoY **%{tr_num(d,1)}** — güçlü büyüme ({donem}).")
         elif d >= 0:
             notr.append(f"**{lab}** YoY **%{tr_num(d,1)}** — enflasyon altında kalabilir.")
@@ -5806,7 +5873,7 @@ def isyatirim_mali_tablo(
             ozet[key] = {
                 "deger": a,
                 "onceki_yoy": b,
-                "degisim_%": round((a / b - 1) * 100, 2) if a and b else None,
+                "degisim_%": yoy_degisim_yuzde(a, b),
                 "kalem": desc,
             }
 
@@ -5953,7 +6020,7 @@ def isyatirim_mali_tablo(
         ozet["net_parasal_pozisyon"] = {
             "deger": npp,
             "onceki_yoy": npp_yoy,
-            "degisim_%": round((npp / npp_yoy - 1) * 100, 2) if npp is not None and npp_yoy else None,
+            "degisim_%": yoy_degisim_yuzde(npp, npp_yoy),
             "kalem": "Net parasal pozisyon kazançları (kayıpları) — enflasyon muhasebesi",
         }
         oranlar["net_parasal_pozisyon"] = npp
@@ -6692,6 +6759,73 @@ def df_to_excel_bytes(df: pd.DataFrame, meta: dict = None) -> bytes:
     return buf.read()
 
 
+
+def _temiz_fiyat_df_risk(fd):
+    """Risk raporu histogramı için fiyat/getiri serisinden inf/nan temizle."""
+    if fd is None:
+        return fd
+    try:
+        import numpy as np
+        df = fd.copy() if hasattr(fd, "copy") else pd.DataFrame(fd)
+        # kolon adayları
+        price_cols = [c for c in df.columns if str(c).lower() in (
+            "fiyat", "price", "close", "adj close", "adj_close", "kapanis", "değer", "deger"
+        )]
+        if not price_cols and len(df.columns):
+            # sayısal kolonlar
+            for c in df.columns:
+                if pd.api.types.is_numeric_dtype(df[c]):
+                    price_cols.append(c)
+        for c in price_cols:
+            s = pd.to_numeric(df[c], errors="coerce")
+            s = s.replace([np.inf, -np.inf], np.nan)
+            s = s.where(s > 0)
+            s = s.ffill().bfill()
+            df[c] = s
+        df = df.replace([np.inf, -np.inf], np.nan)
+        # getiri kolonları varsa
+        for c in list(df.columns):
+            if "getiri" in str(c).lower() or "return" in str(c).lower() or "ret" == str(c).lower():
+                s = pd.to_numeric(df[c], errors="coerce").replace([np.inf, -np.inf], np.nan)
+                # aşırı uçları kırp
+                if s.notna().sum() > 5:
+                    lo, hi = s.quantile(0.001), s.quantile(0.999)
+                    s = s.clip(lo, hi)
+                df[c] = s
+        df = df.dropna(how="all")
+        return df
+    except Exception:
+        return fd
+
+
+def _guvenli_turkce_risk_raporu(core_mod, fd, *args, **kwargs):
+    """core.turkce_risk_raporu — inf hist hatasına karşı sarmalayıcı."""
+    fd2 = _temiz_fiyat_df_risk(fd)
+    try:
+        return core_mod.turkce_risk_raporu(fd2, *args, **kwargs)
+    except ValueError as e:
+        if "not finite" in str(e).lower() or "inf" in str(e).lower():
+            # son çare: getirileri elle kırpılmış seri ile tekrar
+            try:
+                import numpy as np
+                df = fd2.copy()
+                pc = None
+                for c in df.columns:
+                    if pd.api.types.is_numeric_dtype(df[c]):
+                        pc = c
+                        break
+                if pc is not None:
+                    px = pd.to_numeric(df[pc], errors="coerce").replace([np.inf, -np.inf], np.nan)
+                    px = px.where(px > 0).ffill().bfill()
+                    rets = px.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+                    rets = rets.clip(rets.quantile(0.005), rets.quantile(0.995))
+                    df[pc] = px
+                    return core_mod.turkce_risk_raporu(df, *args, **kwargs)
+            except Exception:
+                pass
+        raise
+
+
 def show_df(df: pd.DataFrame, cols: list, height: int = 420):
     if df is None or df.empty:
         st.info("Gösterilecek veri yok.")
@@ -6766,6 +6900,7 @@ def show_df(df: pd.DataFrame, cols: list, height: int = 420):
                 col_cfg[c] = st.column_config.TextColumn(c, width="small")
     except Exception:
         col_cfg = None
+        view = format_df_tr(view)
     st.dataframe(
         view, use_container_width=True, height=height, hide_index=True,
         column_config=col_cfg if col_cfg else None,
@@ -9671,12 +9806,7 @@ elif sayfa == "📦 Rapor Paketleri":
                     return None, None
 
                 def _pct(a, b):
-                    try:
-                        if a is None or b is None or b == 0:
-                            return None
-                        return round((float(a) / float(b) - 1.0) * 100.0, 1)
-                    except Exception:
-                        return None
+                    return yoy_degisim_yuzde(a, b)
 
                 def _marj(kar, sat):
                     try:
@@ -12473,7 +12603,7 @@ elif sayfa == "🔎 Fon Detay":
                 if rapor_tur.startswith("Quant") and core.HAS_QUANTSTATS:
                     path = core.quantstats_rapor(fd, kod, ad=ad, benchmark_returns=bm, ekstra_metrikler=ek_m)
                 else:
-                    path = core.turkce_risk_raporu(
+                    path = _guvenli_turkce_risk_raporu(core, 
                         fd, kod, ad=ad, rf=analiz.rf,
                         benchmark_returns=bm, benchmark_ad="BIST100",
                         ekstra_metrikler=ek_m, dagilim=dagilim_fon,
@@ -12580,7 +12710,7 @@ elif sayfa == "📈 Hisse & Karma Portföy":
                         if det.get("error"):
                             st.error(det["error"])
                         else:
-                            path = core.turkce_risk_raporu(
+                            path = _guvenli_turkce_risk_raporu(core, 
                                 det["fiyat_df"], det["kod"], ad=det["sembol"],
                                 rf=analiz.rf,
                                 benchmark_returns=core.yahoo_daily_returns("XU100.IS"),
@@ -14285,12 +14415,26 @@ elif sayfa == "🔎 Hisse Detay":
                 ]
                 for i, (lab, key) in enumerate(labels_kpi):
                     item = oz.get(key) or {}
+                    # YoY: abs formülü; yoksa yeniden hesap
                     delta = item.get("degisim_%")
-                    kpis[i].metric(
-                        lab,
-                        _tl(item.get("deger")),
-                        delta=f"%{delta}" if delta is not None else None,
-                    )
+                    if delta is None:
+                        delta = yoy_degisim_yuzde(item.get("deger"), item.get("onceki_yoy"))
+                    else:
+                        try:
+                            delta = float(delta)
+                        except (TypeError, ValueError):
+                            delta = yoy_degisim_yuzde(item.get("deger"), item.get("onceki_yoy"))
+                    # Streamlit: sayısal delta → ↑ yeşil / ↓ kırmızı (normal)
+                    # Metin "%-3.22" sayı sanılmaz ve yanlışlıkla yeşil kalır
+                    if delta is not None and delta == delta and abs(delta) < 1e6:
+                        kpis[i].metric(
+                            lab,
+                            _tl(item.get("deger")),
+                            delta=f"{delta:+.2f}%".replace(".", ","),
+                            delta_color="normal",
+                        )
+                    else:
+                        kpis[i].metric(lab, _tl(item.get("deger")))
                 if orans:
                     st.markdown("**İş Yatırım kalemlerinden oranlar (güncel dönem)**")
                     _odf = oranlar_tablo_df(orans)
@@ -15065,7 +15209,7 @@ elif sayfa == "🔎 Hisse Detay":
                     st.warning("Yeterli fiyat serisi yok.")
                 else:
                     try:
-                        path = core.turkce_risk_raporu(
+                        path = _guvenli_turkce_risk_raporu(core, 
                             fd, kod, ad=ad, rf=get_analiz().rf,
                             benchmark_returns=core.yahoo_daily_returns("XU100.IS"),
                             ekstra_metrikler=m,

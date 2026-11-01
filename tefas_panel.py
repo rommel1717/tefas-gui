@@ -502,16 +502,22 @@ def _mali_kalemler(sess: requests.Session, V, code: str, y: int, p: int, gruplar
 
 
 def _buyume(cur: Optional[float], prev: Optional[float]) -> Tuple[Optional[float], str]:
-    """(% değişim, durum). durum: kara | zarara | zarar_azaldi | zarar_buyudu | ''"""
+    """
+    YoY % = (cur − prev) / |prev| × 100  (işaret değişiminde yön doğru)
+    durum: kara | zarara | zarar_azaldi | zarar_buyudu | ''
+    """
     if cur is None or prev is None:
         return None, ""
-    if prev > 0:
-        return ((cur / prev - 1) * 100, "zarara" if cur < 0 else "")
-    if prev < 0:
-        if cur > 0:
-            return None, "kara"
-        return None, "zarar_azaldi" if cur > prev else "zarar_buyudu"
-    return None, ""
+    if prev == 0:
+        return None, ""
+    g = (float(cur) - float(prev)) / abs(float(prev)) * 100.0
+    if prev < 0 < cur:
+        return g, "kara"          # zarardan kâra (g pozitif)
+    if prev > 0 > cur:
+        return g, "zarara"        # kârdan zarara (g negatif)
+    if prev < 0 and cur <= 0:
+        return g, "zarar_azaldi" if cur > prev else "zarar_buyudu"
+    return g, ""
 
 
 def _gui_otomatik_yorum_ekle(kod: str, donem: str = "") -> str:
@@ -548,8 +554,18 @@ def _gui_otomatik_yorum_ekle(kod: str, donem: str = "") -> str:
 def _not_uret(k: dict) -> Tuple[str, Optional[int]]:
     """
     Yeni bilanço final skor (0–100) + kurumsal not.
-    Satış/faaliyet/net kâr YoY + marj + isteğe bağlı gui paket.
-    Dönüş: (not_metni, puan_ham) — puan_ham geriye uyumluluk; final skor not içinde.
+
+    Ham puan (yaklaşık −8…+12):
+      · Satış YoY: ≥20 →+2, ≥10 →+1, <0 →−1
+      · Faaliyet YoY: aynı; zarardan kâra →+2; zarar büyüdü →−2
+      · Net kâr YoY: ≥25 →+3, ≥10 →+2, ≥0 →+1, <0 →−2;
+        zarardan kâra →+3; zarara dönüş →−3; zarar azaldı →+1; büyüdü →−3
+      · Net marj: seviye (≥12 →+1, <3 →−1) + YoY yön (↑/↓ ±1)
+
+    final ≈ clamp(55 + puan×6, 0..100)
+    Varsa gui bilanço kalite skoru ile: 0.55×final + 0.45×kalite
+
+    Etiket: ≥75 Güçlü · ≥60 İyi · ≥45 Karışık · aksi Zayıf
     """
     parca, puan = [], 0
     sat, faal, net = k.get("sat"), k.get("faal"), k.get("net")
