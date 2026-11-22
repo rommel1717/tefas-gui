@@ -28,6 +28,8 @@ import tefas_ek as TE  # noqa: E402
 import tefas_portfoyum  # noqa: E402
 import tefas_bist  # noqa: E402
 import tefas_panel  # noqa: E402
+import tefas_akilli  # noqa: E402
+import tefas_arac  # noqa: E402
 # ── Sayfa ayarı ─────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="M.Durmaz · TEFAS Fon Analiz",
@@ -7081,8 +7083,11 @@ def risk_badge(seviye: str) -> str:
 # ── Sayfa listesi (navigasyon) ─────────────────────────────────────────────
 SAYFA_LISTESI = [
     "🏠 Ana Sayfa",
+    "📅 Günlük Özet",
     "🔍 Fon Tarama",
     "📋 Tüm Fon Sıralaması",
+    "🧠 Akıllı Portföy",
+    "🛠️ Analiz Araçları",
     "🧪 Filtre Stüdyosu",
     "⚖️ Karşılaştırma",
     "📦 Rapor Paketleri",
@@ -12179,6 +12184,33 @@ elif sayfa == "💼 Portföyüm":
         st.caption("Önce Excel yükleyin — panel o zaman dolar.")
 
     st.caption("Excel Özet/Lotlar formatı desteklenir. Canlı fiyat TEFAS; yoksa Excel değer kullanılır.")
+
+elif sayfa == "🧠 Akıllı Portföy":
+    tefas_akilli.render(
+        st, core, get_analiz,
+        sepet_ekle=sepet_ekle,
+        download_excel_button=download_excel_button,
+        show_df=show_df,
+        sanal_portfoy_getir=lambda: (st.session_state.get("sanal_portfoy") or load_sanal_portfoy()),
+    )
+
+elif sayfa == "🛠️ Analiz Araçları":
+    tefas_arac.render(
+        st, core, get_analiz,
+        sepet_ekle=sepet_ekle,
+        download_excel_button=download_excel_button,
+        show_df=show_df,
+        sanal_portfoy_getir=lambda: (st.session_state.get("sanal_portfoy") or load_sanal_portfoy()),
+        alarm_kaydet=alarm_kaydet,
+        alarm_webhook=alarm_webhook_gonder,
+    )
+
+elif sayfa == "📅 Günlük Özet":
+    tefas_arac.render_ozet(
+        st, core, get_analiz,
+        sanal_portfoy_getir=lambda: (st.session_state.get("sanal_portfoy") or load_sanal_portfoy()),
+        alarm_kaydet=alarm_kaydet,
+    )
 
 elif sayfa == "🎯 Optimizasyon":
     st.header("🎯 Portföy Optimizasyonu")
