@@ -30,6 +30,7 @@ import tefas_bist  # noqa: E402
 import tefas_panel  # noqa: E402
 import tefas_akilli  # noqa: E402
 import tefas_arac  # noqa: E402
+import tefas_hisse  # noqa: E402
 # ── Sayfa ayarı ─────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="M.Durmaz · TEFAS Fon Analiz",
@@ -7088,6 +7089,7 @@ SAYFA_LISTESI = [
     "📋 Tüm Fon Sıralaması",
     "🧠 Akıllı Portföy",
     "🛠️ Analiz Araçları",
+    "📊 Hisse Analizi",
     "🧪 Filtre Stüdyosu",
     "⚖️ Karşılaştırma",
     "📦 Rapor Paketleri",
@@ -8141,7 +8143,13 @@ elif sayfa == "🔍 Fon Tarama":
             min_value=0.5, max_value=30.0, step=0.5, placeholder="yok",
             help="Boş = filtre yok. En kötü %5 günlerin ortalaması.",
         )
-        zorunlu_kazanma = e8.checkbox(
+        max_negatif_gun = e8.number_input(
+            "Max negatif gün oranı %",
+            value=float(sc["max_negatif_gun"]) if sc.get("max_negatif_gun") is not None else None,
+            min_value=0.0, max_value=100.0, step=1.0, placeholder="yok",
+            help="Günlerin en fazla yüzde kaçı eksi olsun. Örn. 55 → çok dalgalı fonları eker. Kazanma oranı yoksa 100−kazanma kullanılır.",
+        )
+        zorunlu_kazanma = st.checkbox(
             "Kazanma oranı filtresini uygula",
             value=False if _genis else (min_kazanma is not None),
             help="Kapalıyken min kazanma oranı uygulanmaz → daha geniş sonuç.",
@@ -8288,6 +8296,7 @@ elif sayfa == "🔍 Fon Tarama":
                     "min_sortino": min_sortino,
                     "max_var95": max_var95,
                     "max_cvar95": max_cvar95,
+                    "max_negatif_gun": max_negatif_gun,
                     "min_cagr": min_cagr,
                     "min_en_iyi": min_en_iyi,
                     "max_toplam_kom": max_toplam_kom,
@@ -8333,6 +8342,13 @@ elif sayfa == "🔍 Fon Tarama":
         mkaz = meta.get("min_kazanma")
         if mkaz is not None and "kazanma_orani" in w.columns:
             w = w[pd.to_numeric(w["kazanma_orani"], errors="coerce").fillna(0) >= float(mkaz)]
+        # Negatif gün oranı (üst sınır)
+        mneg = meta.get("max_negatif_gun")
+        if mneg is not None:
+            if "negatif_gun_orani" in w.columns:
+                w = w[pd.to_numeric(w["negatif_gun_orani"], errors="coerce").fillna(100) <= float(mneg)]
+            elif "kazanma_orani" in w.columns:
+                w = w[(100 - pd.to_numeric(w["kazanma_orani"], errors="coerce").fillna(0)) <= float(mneg)]
         # En kötü gün (alt sınır: -5 → -8'likleri ele)
         mek = meta.get("min_en_kotu")
         if mek is not None and "en_kotu_gun" in w.columns:
@@ -12203,6 +12219,15 @@ elif sayfa == "🛠️ Analiz Araçları":
         sanal_portfoy_getir=lambda: (st.session_state.get("sanal_portfoy") or load_sanal_portfoy()),
         alarm_kaydet=alarm_kaydet,
         alarm_webhook=alarm_webhook_gonder,
+    )
+
+elif sayfa == "📊 Hisse Analizi":
+    tefas_hisse.render(
+        st, core, get_analiz,
+        sepet_ekle=sepet_ekle,
+        download_excel_button=download_excel_button,
+        show_df=show_df,
+        sanal_portfoy_getir=lambda: (st.session_state.get("sanal_portfoy") or load_sanal_portfoy()),
     )
 
 elif sayfa == "📅 Günlük Özet":

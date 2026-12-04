@@ -68,3 +68,34 @@ def temizle(max_gun: float | None = None) -> int:
     except Exception:
         pass
     return n
+
+
+# ── DataFrame cache (OHLCV vb.) ─────────────────────────────────────────────
+def oku_df(anahtar: str, periyod: float, ttl_saat: float = 6.0, bayat_ok: bool = False) -> pd.DataFrame | None:
+    p = _yol("df_" + str(anahtar))
+    try:
+        if not p.exists():
+            return None
+        with p.open(encoding="utf-8") as f:
+            ilk = f.readline().strip().lstrip("#").strip()
+        meta = dict(kv.split("=", 1) for kv in ilk.split(";") if "=" in kv)
+        per, ts = float(meta.get("periyod", 0)), float(meta.get("ts", 0))
+        if per + 1e-9 < periyod:
+            return None
+        if not bayat_ok and (time.time() - ts) > ttl_saat * 3600:
+            return None
+        df = pd.read_csv(p, comment="#", index_col=0, parse_dates=True)
+        return df if len(df) >= 5 else None
+    except Exception:
+        return None
+
+
+def yaz_df(anahtar: str, df: pd.DataFrame, periyod: float) -> bool:
+    try:
+        KLASOR.mkdir(parents=True, exist_ok=True)
+        with _yol("df_" + str(anahtar)).open("w", encoding="utf-8", newline="") as f:
+            f.write(f"# periyod={periyod};ts={time.time():.0f}\n")
+            df.to_csv(f, index_label="tarih")
+        return True
+    except Exception:
+        return False

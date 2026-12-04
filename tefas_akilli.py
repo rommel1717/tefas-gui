@@ -420,7 +420,7 @@ def ortak_pencere(series: dict, ay: int | None = 12, min_gun: int = 60):
     return dna, dusen
 
 
-def seri_metrik(nav: pd.Series, rf: float = 0.40) -> dict:
+def seri_metrik(nav: pd.Series, rf: float = 0.40, bench: pd.Series | None = None) -> dict:
     nav = pd.Series(nav).dropna()
     if len(nav) < 3:
         return {}
@@ -432,11 +432,47 @@ def seri_metrik(nav: pd.Series, rf: float = 0.40) -> dict:
     dn = r[r < 0]
     dvol = float(dn.std() * math.sqrt(GUN)) if len(dn) > 2 else float("nan")
     dd = float((nav / nav.cummax() - 1).min())
-    return {
+    out = {
         "getiri_%": toplam * 100, "yillik_%": yillik * 100, "vol_%": vol * 100,
         "sharpe": (yillik - rf) / vol if vol > 0 else float("nan"),
         "sortino": (yillik - rf) / dvol if dvol and dvol == dvol and dvol > 0 else float("nan"),
         "max_dd_%": dd * 100, "gun": int(len(r)),
+    }
+    # Alpha / Beta / Capture (benchmark varsa)
+    if bench is not None:
+        bm = _alpha_beta_capture(nav, bench, rf)
+        out.update(bm)
+    return out
+
+
+def _alpha_beta_capture(nav: pd.Series, bench: pd.Series, rf: float = 0.40) -> dict:
+    """Günlük getirilerden beta, alpha (yıllık %), upside/downside capture."""
+    a = pd.Series(nav).dropna().pct_change().dropna()
+    b = pd.Series(bench).dropna().pct_change().dropna()
+    d = pd.concat([a.rename("a"), b.rename("b")], axis=1).dropna()
+    if len(d) < 40:
+        return {}
+    var_b = float(d["b"].var())
+    if var_b <= 0:
+        return {}
+    cov = float(d["a"].cov(d["b"]))
+    beta = cov / var_b
+    # Jensen alpha (günlük → yıllık)
+    rf_d = (1 + rf) ** (1 / GUN) - 1
+    alpha_d = float(d["a"].mean() - (rf_d + beta * (d["b"].mean() - rf_d)))
+    alpha_y = ((1 + alpha_d) ** GUN - 1) * 100
+    # Capture ratios
+    up = d[d["b"] > 0]
+    dn = d[d["b"] < 0]
+    up_cap = float(up["a"].mean() / up["b"].mean()) * 100 if len(up) > 5 and up["b"].mean() != 0 else float("nan")
+    dn_cap = float(dn["a"].mean() / dn["b"].mean()) * 100 if len(dn) > 5 and dn["b"].mean() != 0 else float("nan")
+    # Correlation & tracking error
+    corr = float(d["a"].corr(d["b"]))
+    te = float((d["a"] - d["b"]).std() * math.sqrt(GUN) * 100)
+    return {
+        "beta": beta, "alpha_%": alpha_y,
+        "upside_capture_%": up_cap, "downside_capture_%": dn_cap,
+        "corr_bench": corr, "tracking_error_%": te,
     }
 
 
@@ -770,6 +806,113 @@ def risk_notlari(r, maks: int = 3) -> list[str]:
     return [t for _, t in n[:maks]]
 
 
+def gelismis_filtre(
+    df: pd.DataFrame,
+    *,
+    min_sharpe: float | None = None,
+    max_dd: float | None = None,
+    max_vol: float | None = None,
+    min_kazanma: float | None = None,
+    min_en_kotu: float | None = None,
+    max_negatif_gun: float | None = None,
+    min_sortino: float | None = None,
+    kategori: list[str] | None = None,
+    baskin_tur: list[str] | None = None,
+    min_getiri_1y: float | None = None,
+    serbest_haric: bool = True,
+) -> pd.DataFrame:
+    """Fon tarama için genişletilmiş filtre seti.
+    max_negatif_gun: negatif gün oranı üst sınırı % (örn 55 → günlerin en fazla %55'i eksi).
+    kazanma_orani yoksa 100 - negatif_gun türetilir.
+    """
+    out = df.copy()
+    if serbest_haric and len(out):
+        out = out.loc[~serbest_maske(out)].copy()
+    if kategori:
+        kol = next((c for c in ("kategori", "fon_kategori", "tur") if c in out.columns), None)
+        if kol:
+            want = {_ascii_kucuk(x) for x in kategori}
+            out = out[out[kol].map(_ascii_kucuk).isin(want) | out[kol].map(_ascii_kucuk).apply(
+                lambda s: any(w in s for w in want))]
+    if baskin_tur:
+        kol = _tur_kolonu(out)
+        if kol:
+            want = {_ascii_kucuk(x) for x in baskin_tur}
+            out = out[out[kol].map(_ascii_kucuk).apply(lambda s: any(w in s for w in want))]
+    rules = [
+        ("sharpe", min_sharpe, True),
+        ("max_drawdown", max_dd, True),   # max_dd genelde negatif; eşik -20 → daha az negatif olanlar
+        ("volatilite", max_vol, False),
+        ("sortino", min_sortino, True),
+        ("getiri_1y", min_getiri_1y, True),
+        ("en_kotu_gun", min_en_kotu, True),
+    ]
+    for col, esik, yuksek_iyi in rules:
+        if esik is None or col not in out.columns:
+            continue
+        s = _num(out, col)
+        out = out.loc[s >= float(esik) if yuksek_iyi else s <= float(esik)]
+    # Kazanma / negatif gün
+    if "kazanma_orani" in out.columns and min_kazanma is not None:
+        out = out.loc[_num(out, "kazanma_orani") >= float(min_kazanma)]
+    if max_negatif_gun is not None:
+        if "negatif_gun_orani" in out.columns:
+            out = out.loc[_num(out, "negatif_gun_orani") <= float(max_negatif_gun)]
+        elif "kazanma_orani" in out.columns:
+            out = out.loc[(100 - _num(out, "kazanma_orani")) <= float(max_negatif_gun)]
+    return out.reset_index(drop=True)
+
+
+def gundem_fon_yorumu(cfg: dict | None = None) -> dict:
+    """Güncel piyasa rejimine göre kural tabanlı fon kategorisi önerisi (haber özetleriyle).
+    Canlı haber çekmez; sabit gündem şablonları + cfg (TÜFE/faiz) ile çalışır.
+    UI tarafında web araması sonucuyla zenginleştirilebilir.
+    """
+    tufe = float((cfg or {}).get("tufe_yillik") or 30)
+    mevduat = float((cfg or {}).get("mevduat_yillik") or 40)
+    # Rejim: yüksek reel faiz → para piyasası / kısa vadeli borçlanma; düşük reel → hisse/altın
+    reel = mevduat - tufe
+    if reel >= 8:
+        rejim = "yuksek_reel_faiz"
+        oneriler = [
+            ("Para piyasası / likit fonlar", "Yüksek nominal faiz + sığ düşüş; nakit parkı için uygun"),
+            ("Kısa vadeli borçlanma", "Faiz indirimi gecikirse de carry taşıyabilir"),
+            ("Serbest / esnek (düşük vol)", "Yalnızca düşük MaxDD ve yüksek Sharpe ile"),
+        ]
+        kacin = ["Agresif hisse senedi fonları (yüksek beta)", "Kaldıraçlı / serbest spekülatif"]
+        ozet = (f"Reel faiz yaklaşık %{reel:.0f} (mevduat {mevduat:.0f} − TÜFE {tufe:.0f}). "
+                "Sıkı para politikası ve fon piyasası güven hassasiyeti döneminde likidite ve sığ düşüş öncelikli.")
+    elif reel >= 0:
+        rejim = "notr_reel"
+        oneriler = [
+            ("Değişken / dengeli fonlar", "Hisse + faiz karışımı ile orta yol"),
+            ("Temettü / düşük beta hisse fonları", "Yükselişte katıl, düşüşte daha az kaybet"),
+            ("Altın / kıymetli maden (küçük pay)", "Kur ve jeopolitik hedge"),
+        ]
+        kacin = ["Tek tema / tek sektör yoğun fonlar"]
+        ozet = (f"Reel faiz sınırlı (%{reel:.0f}). Enflasyon ve TCMB adımları netleşene kadar çeşitlendirilmiş "
+                "değişken/dengeli fonlar daha makul.")
+    else:
+        rejim = "negatif_reel"
+        oneriler = [
+            ("Hisse senedi fonları (kalite filtresiyle)", "Negatif reel faiz ortamında uzun vadeli hisse taşıma gerekçesi güçlenir"),
+            ("Değişken fonlar", "Zamanlama riskini yumuşatır"),
+            ("Altın fonları", "Enflasyon hedge"),
+        ]
+        kacin = ["Sadece para piyasası (satın alma gücü erir)"]
+        ozet = (f"Reel faiz negatif (%{reel:.0f}). Uzun vadede hisse/altın ağırlığı artabilir; "
+                "kısa vadede oynaklık yüksek kalabilir.")
+    return {
+        "rejim": rejim, "reel_faiz_%": reel, "tufe": tufe, "mevduat": mevduat,
+        "ozet": ozet, "oneriler": oneriler, "kacin": kacin,
+        "filtre_ipucu": {
+            "yuksek_reel_faiz": dict(min_sharpe=0.3, max_dd=-12.0, max_vol=15.0, min_kazanma=48.0, max_negatif_gun=52.0),
+            "notr_reel": dict(min_sharpe=0.2, max_dd=-25.0, max_vol=30.0, min_kazanma=42.0, max_negatif_gun=58.0),
+            "negatif_reel": dict(min_sharpe=0.0, max_dd=-40.0, max_vol=50.0, min_kazanma=40.0, max_negatif_gun=60.0),
+        }.get(rejim, {}),
+    }
+
+
 def _tavsiye_tanimlari(df: pd.DataFrame) -> list[dict]:
     ter_kol = next((c for c in ("ter", "toplam_gider_orani", "yonetim_ucreti", "yillik_maliyet") if c in df.columns), None)
     return [
@@ -781,6 +924,14 @@ def _tavsiye_tanimlari(df: pd.DataFrame) -> list[dict]:
              yorum=lambda r: f"Sortino {_f(r.get('sortino'), 2)}: yalnızca kötü dalgalanmaya göre güçlü getiri"),
         dict(k="dd", ikon="🧱", baslik="En sığ düşüş (savunmacı)", col="max_drawdown", yi=True,
              yorum=lambda r: f"Maks. düşüş {_f(r.get('max_drawdown'))}%: dip noktalarda en az kayıp"),
+        dict(k="kazanma", ikon="📈", baslik="En tutarlı (kazanma oranı)", col="kazanma_orani", yi=True,
+             yorum=lambda r: f"Günlerin %{_f(r.get('kazanma_orani'), 0)}'i pozitif — istikrarlı seyir"),
+        dict(k="en_kotu", ikon="🧊", baslik="En yumuşak kötü gün", col="en_kotu_gun", yi=True,
+             yorum=lambda r: f"En kötü gün {_f(r.get('en_kotu_gun'), 1)}% — kuyruk riski sınırlı"),
+        dict(k="calmar", ikon="🎯", baslik="Getiri/düşüş (Calmar)", col="calmar", yi=True,
+             yorum=lambda r: f"Calmar {_f(r.get('calmar'), 2)}: düşüşe göre en verimli getiri"),
+        dict(k="vol", ikon="🌊", baslik="En düşük oynaklık", col="volatilite", yi=False,
+             yorum=lambda r: f"Volatilite %{_f(r.get('volatilite'))} — sakin seyir"),
         dict(k="reel", ikon="💰", baslik="Reel getiri lideri", col="reel_1y", yi=True,
              yorum=lambda r: f"Enflasyon sonrası 1Y reel %{_f(r.get('reel_1y'))}"),
         dict(k="mevduat", ikon="🏦", baslik="Mevduatı en çok geçen", col="vs_mevduat", yi=True,
@@ -937,9 +1088,10 @@ def backtest_hesapla(series: dict, weights: dict, *, ay: int = 12, rebalance: st
     navs.update(benchmark_serileri(idx, cfg, bist))
     nav_df = pd.DataFrame({k: v.reindex(idx).ffill() for k, v in navs.items()})
     nav_df = nav_df.div(nav_df.iloc[0]).mul(100.0)
+    bench = nav_df["BIST100"] if "BIST100" in nav_df.columns else None
     rows = []
     for k in nav_df.columns:
-        m = seri_metrik(nav_df[k], rf)
+        m = seri_metrik(nav_df[k], rf, bench=None if k == "BIST100" else bench)
         if m:
             rows.append({"Seri": k, **m})
     met = pd.DataFrame(rows).set_index("Seri")
@@ -1274,11 +1426,66 @@ def _veri_kaynagi(c: _Ctx):
 
 
 # ── Sekme 1: Portföy & 20 tavsiye ───────────────────────────────────────────
+def _tab_gundem(c: _Ctx, df_src):
+    """Gündem + rejim bazlı fon önerisi + gelişmiş filtre önizlemesi."""
+    st = c.st
+    g = gundem_fon_yorumu(c.cfg)
+    st.subheader("📰 Gündem & fon rejimi")
+    st.info(g["ozet"])
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Rejim", g["rejim"].replace("_", " "))
+    c2.metric("Reel faiz (yaklaşık) %", f"{g['reel_faiz_%']:.1f}")
+    c3.metric("TÜFE / Mevduat", f"{g['tufe']:.0f} / {g['mevduat']:.0f}")
+    st.markdown("**Bu rejime uygun kategoriler**")
+    for ad, acik in g["oneriler"]:
+        st.markdown(f"- **{ad}** — {acik}")
+    st.markdown("**Dikkat / kaçın**")
+    for x in g["kacin"]:
+        st.markdown(f"- {x}")
+    # Güncel haber özeti (statik şablon — kullanıcıya bağlam)
+    with st.expander("📌 Piyasa notları (örnek gündem maddeleri)"):
+        st.markdown(
+            """
+- TCMB fonlama maliyeti politika faizinin üzerinde seyrediyor; faiz indirimi beklentileri ertelenmiş durumda.
+- Fon piyasasında güven hassasiyeti ve likidite temaları öne çıkıyor; MaxDD ve kazanma oranı filtreleri önem kazandı.
+- Hisse senedi fonları kategori ortalamasında zayıf; para piyasası ve borçlanma araçları görece daha istikrarlı.
+- Enflasyon verisi ve PPK toplantısı kısa vadeli yönü belirleyebilir.
+            """
+        )
+        st.caption("Haber özeti bilgilendirme amaçlıdır; yatırım tavsiyesi değildir. Kaynak: kamuoyu piyasa bültenleri.")
+    ip = g.get("filtre_ipucu") or {}
+    st.markdown("**Rejime uygun filtre önerisi** (Fon Tarama / kalite kapılarına uygulanabilir)")
+    st.json(ip)
+    if df_src is not None and not df_src.empty and ip:
+        st.subheader("🔍 Hızlı akıllı önizleme (mevcut tarama verisi)")
+        f = gelismis_filtre(
+            df_src,
+            min_sharpe=ip.get("min_sharpe"),
+            max_dd=ip.get("max_dd"),
+            max_vol=ip.get("max_vol"),
+            min_kazanma=ip.get("min_kazanma"),
+            max_negatif_gun=ip.get("max_negatif_gun"),
+            serbest_haric=True,
+        )
+        if f.empty:
+            st.warning("Filtre sonrası fon kalmadı — eşikleri gevşetin veya tarama verisini yenileyin.")
+        else:
+            skorlu = akilli_skor_hesapla(f, "Dengeli")
+            cols = [x for x in ("kod", "ad", "kategori", "baskin_tur", "akilli_skor_v2", "getiri_1y",
+                                "sharpe", "sortino", "max_drawdown", "volatilite", "kazanma_orani", "en_kotu_gun") if x in skorlu.columns]
+            st.dataframe(skorlu.sort_values("akilli_skor_v2", ascending=False)[cols].head(15).round(2),
+                         use_container_width=True, hide_index=True)
+            st.caption(f"{len(f)} fon filtreden geçti · üst 15 akıllı skora göre.")
+
+
 def _tab_portfoy(c: _Ctx, df_src):
     st = c.st
     if df_src is None or df_src.empty:
         st.info("Önce veri kaynağını (tarama) hazırlayın.")
         return
+    # Mini gündem şeridi
+    g = gundem_fon_yorumu(c.cfg)
+    st.caption(f"📡 Rejim: **{g['rejim'].replace('_', ' ')}** · reel faiz ~%{g['reel_faiz_%']:.0f} · {g['oneriler'][0][0]}")
     isimler = list(PROFILLER)
     profil = st.selectbox("Yatırımcı profili", isimler, index=isimler.index("Dengeli"), key="ak_profil",
                           format_func=lambda k: f"{profil_etiket(k)}  —  {PROFILLER[k]['grup']}")
@@ -1553,9 +1760,15 @@ def _tab_backtest(c: _Ctx):
     st.caption(f"Dönem: {bt['bas']:%d.%m.%Y} → {bt['son']:%d.%m.%Y} · {len(bt['kodlar'])} fon"
                + (f" · geçmişi kısa olduğu için hariç: {', '.join(bt['dusen'])}" if bt.get("dusen") else ""))
     met = bt["metrik"].copy()
-    met = met.rename(columns={"getiri_%": "Getiri %", "yillik_%": "Yıllık %", "vol_%": "Vol %", "sharpe": "Sharpe",
-                              "sortino": "Sortino", "max_dd_%": "Maks DD %", "gun": "Gün"})
-    st.dataframe(met.round(2), use_container_width=True)
+    met = met.rename(columns={
+        "getiri_%": "Getiri %", "yillik_%": "Yıllık %", "vol_%": "Vol %", "sharpe": "Sharpe",
+        "sortino": "Sortino", "max_dd_%": "Maks DD %", "gun": "Gün",
+        "beta": "Beta", "alpha_%": "Alpha %", "upside_capture_%": "Upside Cap %",
+        "downside_capture_%": "Downside Cap %", "corr_bench": "Korelasyon", "tracking_error_%": "TE %",
+    })
+    goster = [c for c in ["Getiri %", "Yıllık %", "Vol %", "Sharpe", "Sortino", "Maks DD %",
+                          "Beta", "Alpha %", "Upside Cap %", "Downside Cap %", "Korelasyon", "TE %", "Gün"] if c in met.columns]
+    st.dataframe(met[goster].round(2), use_container_width=True)
     port_r = bt["metrik"].loc["Portföy"]
     fark = []
     for ad in ("BIST100", "Mevduat", "TÜFE"):
@@ -1563,6 +1776,17 @@ def _tab_backtest(c: _Ctx):
             fark.append(f"{ad} farkı **{port_r['getiri_%'] - bt['metrik'].loc[ad, 'getiri_%']:+.1f} puan**")
     if fark:
         st.markdown("📊 Portföy getirisi — " + " · ".join(fark))
+    # Alpha / Beta / Capture özeti
+    if "beta" in bt["metrik"].columns and pd.notna(port_r.get("beta")):
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Beta (BIST100)", _f(port_r.get("beta"), 2))
+        c2.metric("Alpha % (yıllık)", _f(port_r.get("alpha_%"), 1),
+                  help="Jensen alpha: risksiz faiz + beta×piyasa üzerindeki fazla getiri")
+        c3.metric("Upside Capture %", _f(port_r.get("upside_capture_%"), 0),
+                  help="Piyasa yükselirken portföy ne kadar yakalıyor (>100 = daha agresif)")
+        c4.metric("Downside Capture %", _f(port_r.get("downside_capture_%"), 0),
+                  help="Piyasa düşerken portföy ne kadar kaybediyor (<100 = koruma)")
+        st.caption("Downside Capture < 100 ve Upside Capture ≥ 100 → asimetrik koruma. Beta ≈ 1 piyasa kadar hareket.")
     st.line_chart(bt["nav"])
     ay_s = bt["aylik"]
     c1, c2, c3 = st.columns(3)
@@ -1852,17 +2076,24 @@ def _tab_kayit(c: _Ctx):
 # ── Ana giriş ───────────────────────────────────────────────────────────────
 def render(st, core, get_analiz, sepet_ekle=None, download_excel_button=None, show_df=None, sanal_portfoy_getir=None):
     st.header("🧠 Akıllı Portföy")
-    st.caption("Profil skoru → çeşitlendirilmiş portföy → 20 gerekçeli tavsiye · geriye dönük test · yeniden dengeleme · "
-               "hedef bazlı kurulum · kayıt & izleme")
+    st.caption("Gündem rejimi · profil skoru · 20 tavsiye · backtest (alpha/beta/capture) · dengeleme · hedef · kayıt")
     c = _Ctx(st, core, get_analiz, sepet_ekle, download_excel_button, show_df, sanal_portfoy_getir)
     df_src = _veri_kaynagi(c)
-    t1, t2, t3, t4, t5 = st.tabs(["🎯 Portföy & 20 Tavsiye", "🧪 Geriye dönük test", "🔁 Yeniden dengeleme",
-                                  "🎚️ Hedef bazlı kurulum", "💾 Kayıtlı & izleme"])
-    for tab, fn in ((t1, lambda: _tab_portfoy(c, df_src)), (t2, lambda: _tab_backtest(c)), (t3, lambda: _tab_denge(c)),
-                    (t4, lambda: _tab_hedef(c)), (t5, lambda: _tab_kayit(c))):
+    t0, t1, t2, t3, t4, t5 = st.tabs([
+        "📰 Gündem & filtre", "🎯 Portföy & 20 Tavsiye", "🧪 Geriye dönük test",
+        "🔁 Yeniden dengeleme", "🎚️ Hedef bazlı kurulum", "💾 Kayıtlı & izleme",
+    ])
+    for tab, fn in (
+        (t0, lambda: _tab_gundem(c, df_src)),
+        (t1, lambda: _tab_portfoy(c, df_src)),
+        (t2, lambda: _tab_backtest(c)),
+        (t3, lambda: _tab_denge(c)),
+        (t4, lambda: _tab_hedef(c)),
+        (t5, lambda: _tab_kayit(c)),
+    ):
         with tab:
             try:
                 fn()
-            except Exception as e:  # bir sekmedeki hata diğerlerini bozmasın
+            except Exception as e:
                 st.error(f"Bu sekmede beklenmeyen hata: {e}")
     st.caption("⚠ Geçmiş performans geleceği garanti etmez. Bu çıktılar otomatik skor/sıralama/simülasyondur; yatırım tavsiyesi değildir.")

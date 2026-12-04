@@ -28,6 +28,7 @@ except Exception:  # pragma: no cover
     _tc = None
 
 GUN = 252
+YF_LOG = {"ok": 0, "hata": 0, "son_hata": "", "son_ok": None}
 SNAP = Path(__file__).resolve().parent / "panel_data" / "fon_snapshot.csv"
 _f = A._f
 
@@ -59,10 +60,57 @@ def yf_seri(sembol: str, ay: int = 13, ttl_saat: float = 6.0) -> pd.Series | Non
         if len(c) >= 5:
             if _tc:
                 _tc.yaz(anahtar, c, ay)
+            YF_LOG["ok"] += 1
+            YF_LOG["son_ok"] = datetime.now().isoformat(timespec="seconds")
             return c
-    except Exception:
-        pass
+    except Exception as e:
+        YF_LOG["hata"] += 1
+        YF_LOG["son_hata"] = f"{sembol}: {str(e)[:100]}"
     return _tc.oku(anahtar, ay, bayat_ok=True) if _tc else None
+
+
+def yf_ohlcv(sembol: str, ay: int = 13, ttl_saat: float = 6.0) -> pd.DataFrame | None:
+    """Open/High/Low/Close/Volume (tz'siz). Disk cache + bayat fallback."""
+    anahtar = f"ohlcv_{sembol}"
+    d = _tc.oku_df(anahtar, ay, ttl_saat) if _tc else None
+    if d is not None:
+        return d
+    try:
+        import yfinance as yf
+        h = yf.Ticker(sembol).history(period=_periyod_str(ay), auto_adjust=True)
+        if h is None or h.empty:
+            raise ValueError("boş")
+        d = h[[c for c in ("Open", "High", "Low", "Close", "Volume") if c in h.columns]].dropna(subset=["Close"]).copy()
+        idx = pd.to_datetime(d.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        d.index = idx.normalize()
+        d = d[~d.index.duplicated(keep="last")].sort_index()
+        if len(d) >= 5:
+            if _tc:
+                _tc.yaz_df(anahtar, d, ay)
+            YF_LOG["ok"] += 1
+            YF_LOG["son_ok"] = datetime.now().isoformat(timespec="seconds")
+            return d
+    except Exception as e:
+        YF_LOG["hata"] += 1
+        YF_LOG["son_hata"] = f"{sembol}: {str(e)[:100]}"
+    return _tc.oku_df(anahtar, ay, bayat_ok=True) if _tc else None
+
+
+def yf_splits(sembol: str) -> pd.Series | None:
+    """Bölünme/bedelsiz oranları (Yahoo)."""
+    try:
+        import yfinance as yf
+        sp = yf.Ticker(sembol).splits
+        if sp is None or len(sp) == 0:
+            return None
+        idx = pd.to_datetime(sp.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        return pd.Series(sp.to_numpy(dtype=float), index=idx.normalize())
+    except Exception:
+        return None
 
 
 def yf_temettu(sembol: str) -> pd.Series | None:
@@ -699,6 +747,187 @@ def uyari_uret(kayitlar: list[dict], series: dict, skorlu: pd.DataFrame | None =
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# 11) Fon ikame önerisi · 14) Kategori sıralaması · 19) Veri sağlığı
+# ═══════════════════════════════════════════════════════════════════════════
+MALIYET_KOLONLARI = ("ter", "toplam_gider_orani", "yillik_maliyet", "giris_kom", "cikis_kom")
+
+
+def _maliyet(r) -> float | None:
+    v = [A._g(r, c) for c in MALIYET_KOLONLARI]
+    v = [x for x in v if x is not None]
+    return float(sum(v)) if v else None
+
+
+def fon_ikame(skorlu: pd.DataFrame, kod: str, n: int = 5, ayni_tur: bool = True, min_skor_artis: float = 0.0) -> pd.DataFrame:
+    """Bir fonun daha yüksek skorlu (ve mümkünse daha ucuz/az riskli) alternatiflerini listeler."""
+    d = skorlu.drop_duplicates("kod")
+    cur = d[d["kod"].astype(str) == str(kod)]
+    if cur.empty or "akilli_skor_v2" not in d.columns:
+        return pd.DataFrame()
+    cur = cur.iloc[0]
+    pool = d[d["kod"].astype(str) != str(kod)]
+    tcol = A._tur_kolonu(d)
+    if ayni_tur and tcol:
+        pool = pool[pool[tcol].astype(str) == str(cur[tcol])]
+    pool = pool[A._num(pool, "akilli_skor_v2") >= float(cur["akilli_skor_v2"]) + float(min_skor_artis)]
+    mc = _maliyet(cur)
+    rows = []
+    for _, r in pool.sort_values("akilli_skor_v2", ascending=False).head(max(n * 3, n)).iterrows():
+        neden = [f"skor {r['akilli_skor_v2'] - cur['akilli_skor_v2']:+.0f}"]
+        dd = A._g(r, "max_drawdown"), A._g(cur, "max_drawdown")
+        if None not in dd and dd[0] > dd[1] + 1:
+            neden.append(f"düşüş daha sığ ({dd[0]:.0f}% vs {dd[1]:.0f}%)")
+        sh = A._g(r, "sharpe"), A._g(cur, "sharpe")
+        if None not in sh and sh[0] > sh[1] + 0.2:
+            neden.append(f"Sharpe {sh[0]:.2f} vs {sh[1]:.2f}")
+        mr = _maliyet(r)
+        dm = (mr - mc) if (mr is not None and mc is not None) else None
+        if dm is not None and dm < -0.05:
+            neden.append(f"maliyet {dm:+.2f} puan")
+        rows.append({"kod": r["kod"], "ad": A._ad(r)[:45], "skor": r["akilli_skor_v2"], "Δskor": r["akilli_skor_v2"] - cur["akilli_skor_v2"],
+                     "getiri_1y": A._g(r, "getiri_1y"), "Δgetiri_1y": (A._g(r, "getiri_1y") or 0) - (A._g(cur, "getiri_1y") or 0),
+                     "sharpe": A._g(r, "sharpe"), "max_dd": A._g(r, "max_drawdown"), "vol": A._g(r, "volatilite"),
+                     "maliyet_fark": dm, "risk": r.get("risk_seviye"), "neden": "; ".join(neden)})
+    out = pd.DataFrame(rows)
+    return out.head(n) if not out.empty else out
+
+
+def tekrar_analizi(skorlu: pd.DataFrame, weights: dict, series: dict, esik: float = 0.90, ay: int = 12) -> list[dict]:
+    """Portföyde birbirine çok benzeyen (korelasyon ≥ esik) fon çiftleri; hangisinin zayıf olduğunu skora göre söyler."""
+    px, _ = A.ortak_pencere({k: series[k] for k in weights if k in series}, ay, min_gun=60)
+    if px is None or px.shape[1] < 2:
+        return []
+    cr = px.pct_change().dropna().corr()
+    sk = skorlu.drop_duplicates("kod").set_index(skorlu.drop_duplicates("kod")["kod"].astype(str))["akilli_skor_v2"] if "kod" in skorlu.columns else pd.Series(dtype=float)
+    out = []
+    kolonlar = list(cr.columns)
+    for i, a in enumerate(kolonlar):
+        for b in kolonlar[i + 1:]:
+            if cr.loc[a, b] >= esik:
+                sa, sb = sk.get(a, np.nan), sk.get(b, np.nan)
+                zayif, guclu = (a, b) if (sa == sa and sb == sb and sa < sb) or (sa != sa) else (b, a)
+                out.append({"fon_a": a, "fon_b": b, "korelasyon": float(cr.loc[a, b]), "zayıf": zayif, "güçlü": guclu,
+                            "ağırlık_a": weights.get(a), "ağırlık_b": weights.get(b)})
+    return sorted(out, key=lambda x: -x["korelasyon"])
+
+
+def kategori_siralama(skorlu: pd.DataFrame, min_fon: int = 3) -> pd.DataFrame:
+    """Her fona kendi kategorisinde sıra/yüzdelik ekler (skor ve 1Y getiri)."""
+    tcol = A._tur_kolonu(skorlu)
+    d = skorlu.drop_duplicates("kod").copy()
+    if not tcol or "akilli_skor_v2" not in d.columns:
+        return pd.DataFrame()
+    d["_kat"] = d[tcol].astype(str)
+    g = d.groupby("_kat")
+    d["kat_n"] = g["kod"].transform("count")
+    d["kat_sira"] = g["akilli_skor_v2"].rank(ascending=False, method="min")
+    d["kat_ust_%"] = (d["kat_sira"] / d["kat_n"] * 100).round(1)
+    if "getiri_1y" in d.columns:
+        d["kat_sira_1y"] = g["getiri_1y"].rank(ascending=False, method="min")
+    d.loc[d["kat_n"] < min_fon, ["kat_sira", "kat_ust_%"]] = np.nan
+    return d
+
+
+def kategori_sampiyonlari(skorlu: pd.DataFrame, min_fon: int = 3) -> pd.DataFrame:
+    d = kategori_siralama(skorlu, min_fon)
+    if d.empty:
+        return d
+    top = d[d["kat_sira"] == 1].sort_values("akilli_skor_v2", ascending=False)
+    cols = [c for c in ("_kat", "kod", "ad", "akilli_skor_v2", "getiri_1y", "sharpe", "max_drawdown", "kat_n") if c in top.columns]
+    return top[cols].rename(columns={"_kat": "kategori"}).reset_index(drop=True)
+
+
+KRITIK_KOLONLAR = ("getiri_1y", "sharpe", "max_drawdown", "volatilite", "likidite_skor", "kategori", "kurucu", "buyukluk", "yatirimci")
+
+
+def veri_sagligi(df: pd.DataFrame | None, *, kap_durum: dict | None = None, kayitlar: list | None = None,
+                 snapshot_tarih: list | None = None, cache_klasor: Path | None = None, simdi: float | None = None) -> pd.DataFrame:
+    """Tüm veri kaynaklarının durumunu tek tabloda toplar. durum: ✅ iyi · ⚠️ dikkat · ❌ sorun."""
+    import time as _t
+    simdi = simdi or _t.time()
+    rows: list[dict] = []
+
+    def ekle(k, sev, ayrinti):
+        rows.append({"kontrol": k, "durum": {"ok": "✅", "uyari": "⚠️", "hata": "❌"}[sev], "ayrıntı": ayrinti})
+
+    if df is None or len(df) == 0:
+        ekle("Tarama verisi", "hata", "Henüz tarama yapılmadı (Fon Tarama / Tüm Fon Sıralaması).")
+    else:
+        ekle("Tarama verisi", "ok" if len(df) >= 100 else "uyari", f"{len(df)} fon")
+        eksik, dusuk = [], []
+        for c in KRITIK_KOLONLAR:
+            if c not in df.columns:
+                eksik.append(c)
+                continue
+            oran = float(pd.to_numeric(df[c], errors="coerce").notna().mean()) if c not in ("kategori", "kurucu") else float(df[c].astype(str).replace({"nan": np.nan, "": np.nan}).notna().mean())
+            if oran < 0.8:
+                dusuk.append(f"{c} %{oran * 100:.0f}")
+        ekle("Kolon doluluğu", "uyari" if (eksik or dusuk) else "ok",
+             ("yok: " + ", ".join(eksik) + "; " if eksik else "") + ("düşük doluluk: " + ", ".join(dusuk) if dusuk else "" if eksik else "kritik kolonlar ≥%80 dolu"))
+        sus = 0
+        if "getiri_1y" in df.columns:
+            sus += int((pd.to_numeric(df["getiri_1y"], errors="coerce").abs() > 1000).sum())
+        if "sharpe" in df.columns:
+            sus += int((pd.to_numeric(df["sharpe"], errors="coerce").abs() > 20).sum())
+        ekle("Aykırı değerler", "uyari" if sus else "ok", f"{sus} şüpheli değer (|1Y getiri|>%1000 veya |Sharpe|>20)" if sus else "belirgin aykırı değer yok")
+        if "kod" in df.columns:
+            dup = int(df["kod"].duplicated().sum())
+            ekle("Tekrarlı kayıt", "uyari" if dup else "ok", f"{dup} tekrar eden fon kodu" if dup else "tekrar yok")
+    kl = cache_klasor or (_tc.KLASOR if _tc else None)
+    try:
+        dosyalar = list(Path(kl).glob("*.csv")) if kl and Path(kl).exists() else []
+    except Exception:
+        dosyalar = []
+    if dosyalar:
+        yas = [(simdi - f.stat().st_mtime) / 3600 for f in dosyalar]
+        ekle("Fiyat cache'i", "ok" if min(yas) < 48 else "uyari",
+             f"{len(dosyalar)} dosya · en yeni {min(yas):.0f} sa, en eski {max(yas):.0f} sa önce · {sum(f.stat().st_size for f in dosyalar) / 1e6:.1f} MB")
+    else:
+        ekle("Fiyat cache'i", "uyari", "boş (ilk çalıştırmada normal)")
+    tarih = snapshot_tarih if snapshot_tarih is not None else snapshot_tarihleri()
+    if tarih:
+        gun = (date.today() - date.fromisoformat(tarih[-1])).days
+        ekle("Fon akışı anlık görüntüleri", "ok" if gun <= 7 else "uyari", f"{len(tarih)} gün · son: {tarih[-1]} ({gun} gün önce)")
+    else:
+        ekle("Fon akışı anlık görüntüleri", "uyari", "henüz kayıt yok")
+    kay = kayitlar if kayitlar is not None else A.kayit_yukle()
+    if kay:
+        kodlar = {k for kt in kay for k in kt.get("agirliklar", {})}
+        if df is not None and "kod" in df.columns and kodlar:
+            bulunan = len(kodlar & set(df["kod"].astype(str)))
+            ekle("Kayıtlı portföyler", "ok" if bulunan == len(kodlar) else "uyari", f"{len(kay)} portföy · {len(kodlar)} fonun {bulunan}'i güncel taramada var")
+        else:
+            ekle("Kayıtlı portföyler", "ok", f"{len(kay)} portföy")
+    else:
+        ekle("Kayıtlı portföyler", "ok", "kayıt yok")
+    top = YF_LOG["ok"] + YF_LOG["hata"]
+    if top == 0:
+        ekle("Yahoo Finance (yfinance)", "ok", "bu oturumda henüz çağrı yapılmadı")
+    else:
+        oran = YF_LOG["hata"] / top
+        ekle("Yahoo Finance (yfinance)", "ok" if oran < 0.1 else "uyari" if oran < 0.5 else "hata",
+             f"{YF_LOG['ok']} başarılı / {YF_LOG['hata']} hatalı" + (f" · son hata: {YF_LOG['son_hata']}" if YF_LOG["son_hata"] else ""))
+    kd = kap_durum
+    if kd is None:
+        try:
+            import tefas_kap as _K
+            kd = _K.durum()
+        except Exception:
+            kd = None
+    if kd is None:
+        ekle("KAP", "uyari", "tefas_kap modülü yüklenemedi")
+    elif not kd.get("parser") or not kd.get("sirket_sayisi"):
+        ekle("KAP", "uyari", "kap-mcp ayrıştırıcıları bulunamadı → bilanço verisi Yahoo'dan gelir (kurulum: pip install kap-mcp --no-deps)")
+    else:
+        lg = kd.get("log", {})
+        top = lg.get("ok", 0) + lg.get("hata", 0)
+        sev = "ok" if top == 0 or lg.get("hata", 0) / top < 0.2 else "uyari"
+        ekle("KAP", sev, f"{kd['sirket_sayisi']} şirket listede · {lg.get('ok', 0)} başarılı / {lg.get('hata', 0)} hatalı istek · "
+                         f"{kd.get('cache_dosya', 0)} bilanço cache'te" + (f" · son hata: {lg['son_hata']}" if lg.get("son_hata") else ""))
+    return pd.DataFrame(rows)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Streamlit arayüzü
 # ═══════════════════════════════════════════════════════════════════════════
 def _kaynak_df(c):
@@ -1224,6 +1453,96 @@ def _tab_uyari(c, alarm_kaydet=None, alarm_webhook=None):
                "fonksiyon bir cron betiğinden de çağrılabilir (uyari_uret).")
 
 
+def _tab_ikame(c):
+    st = c.st
+    sh = st.checkbox("Serbest fonları hariç tut", True, key="ar_ik_sh")
+    d = _evren(c, sh)
+    if d is None:
+        st.info("Önce tarama verisi üretin.")
+        return
+    ad, weights = _portfoy_sec(c, "ar_ik")
+    kodlar = list(weights) if weights else []
+    kod = st.selectbox("Değiştirmeyi düşündüğünüz fon", kodlar, key="ar_ik_kod") if kodlar else st.text_input("Fon kodu", "", key="ar_ik_kodm").strip().upper()
+    a1, a2, a3 = st.columns(3)
+    n = a1.slider("Alternatif sayısı", 3, 15, 5, key="ar_ik_n")
+    ayni = a2.checkbox("Aynı kategoriden", True, key="ar_ik_ayni")
+    artis = a3.number_input("En az skor artışı", 0.0, 50.0, 3.0, 1.0, key="ar_ik_art")
+    if kod and st.button("🔁 Alternatifleri bul", type="primary", key="ar_ik_btn", use_container_width=True):
+        mevcut = d[d["kod"].astype(str) == kod]
+        if mevcut.empty:
+            st.warning(f"{kod} tarama verisinde yok.")
+        else:
+            st.session_state.ar_ikame = {"kod": kod, "cur": mevcut.iloc[0], "tab": fon_ikame(d, kod, n, ayni, artis)}
+    r = st.session_state.get("ar_ikame")
+    if r:
+        cur = r["cur"]
+        st.markdown(f"**{r['kod']}** — skor {_f(cur.get('akilli_skor_v2'), 0)} · 1Y %{_f(cur.get('getiri_1y'))} · Sharpe {_f(cur.get('sharpe'), 2)} · risk {cur.get('risk_seviye')}")
+        if r["tab"].empty:
+            st.success("Seçtiğiniz kriterlerde belirgin şekilde daha iyi alternatif yok — fon kendi kategorisinde güçlü.")
+        else:
+            st.dataframe(r["tab"].round(2), use_container_width=True)
+    if len(weights) >= 2 and st.button("🧬 Portföydeki tekrarlayan fonları bul", key="ar_ik_dup", use_container_width=True):
+        seri = A.serileri_getir(c.st, c.get_analiz, list(weights), periyod=13, ilerleme="Fiyatlar alınıyor…")
+        st.session_state.ar_dup = tekrar_analizi(d, weights, seri)
+    dup = st.session_state.get("ar_dup")
+    if dup is not None:
+        if not dup:
+            st.success("Portföyde birbirine çok benzeyen (ρ ≥ 0.90) fon çifti yok.")
+        else:
+            st.warning(f"{len(dup)} çift birbirine çok benzer; zayıf olanı çıkarıp ağırlığı güçlüye aktarmak veya farklı bir fonla değiştirmek çeşitliliği artırır.")
+            st.dataframe(pd.DataFrame(dup).round(2), use_container_width=True)
+
+
+def _tab_kategori(c):
+    st = c.st
+    sh = st.checkbox("Serbest fonları hariç tut", True, key="ar_kt_sh")
+    d = _evren(c, sh)
+    if d is None:
+        st.info("Önce tarama verisi üretin.")
+        return
+    ks = kategori_siralama(d, st.slider("Kategoride en az fon", 2, 15, 3, key="ar_kt_min"))
+    if ks.empty:
+        st.info("Kategori kolonu yok.")
+        return
+    kod = st.text_input("Fon kodu (kategori konumu için)", "", key="ar_kt_kod").strip().upper()
+    if kod:
+        r = ks[ks["kod"].astype(str) == kod]
+        if r.empty:
+            st.warning("Bu kod taramada yok.")
+        else:
+            r = r.iloc[0]
+            if r["kat_n"] == r["kat_n"] and r.get("kat_sira") == r.get("kat_sira"):
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Kategori", str(r["_kat"])[:30])
+                m2.metric("Skor sırası", f"{int(r['kat_sira'])}/{int(r['kat_n'])}")
+                m3.metric("Üst dilim", f"%{r['kat_ust_%']:.0f}")
+            top = ks[ks["_kat"] == r["_kat"]].sort_values("akilli_skor_v2", ascending=False).head(10)
+            st.dataframe(top[[x for x in ("kod", "ad", "akilli_skor_v2", "getiri_1y", "sharpe", "max_drawdown", "kat_sira") if x in top.columns]].round(2), use_container_width=True)
+    st.markdown("**🥇 Kategori şampiyonları**")
+    st.dataframe(kategori_sampiyonlari(d).round(2), use_container_width=True, height=380)
+
+
+def _tab_saglik(c):
+    st = c.st
+    df = _kaynak_df(c)
+    try:
+        import tefas_kap as K
+        kd = K.durum()
+    except Exception:
+        K, kd = None, None
+    if st.button("🔬 Canlı bağlantı testi yap (yfinance + KAP)", key="ar_sg_test", use_container_width=True):
+        yf_ok = yf_seri("XU100.IS", 1, ttl_saat=0) is not None
+        kap_ok, kap_msg = K.erisim_testi() if K else (False, "modül yok")
+        st.session_state.ar_sg = {"yf": yf_ok, "kap": kap_ok, "kap_msg": kap_msg}
+    t = st.session_state.get("ar_sg")
+    if t:
+        a, b = st.columns(2)
+        (a.success if t["yf"] else a.error)("Yahoo Finance: " + ("erişilebiliyor" if t["yf"] else "erişilemedi"))
+        (b.success if t["kap"] else b.error)(f"KAP: {'erişilebiliyor' if t['kap'] else 'erişilemedi'} ({t['kap_msg']})")
+    st.dataframe(veri_sagligi(df, kap_durum=kd), use_container_width=True, hide_index=True)
+    st.caption("Sonuçlara güven için: ✅ olmayan satırlara bakın. Eksik/eski veri portföy skorlarını ve simülasyonları sessizce bozabilir.")
+
+
 def _tab_cache(c):
     st = c.st
     n, mb = (_tc.boyut() if _tc else (0, 0.0))
@@ -1245,10 +1564,11 @@ def render(st, core, get_analiz, sepet_ekle=None, download_excel_button=None, sh
     if d is not None and date.today().isoformat() not in snapshot_tarihleri():
         snapshot_kaydet(d)  # fon akışı geçmişi için günlük otomatik anlık görüntü
     adlar = ["🎲 Risk simülasyonu", "🧬 Varlık dağılımı", "🌡️ Rejim & faktör", "🏢 Kurucu karnesi", "🌊 Fon akışı", "🧾 Vergi",
-             "📈 Hisse tarayıcı", "💵 Temettü", "📰 Haber", "🗺️ Isı haritaları", "🔔 Uyarılar", "⚙️ Cache"]
+             "📈 Hisse tarayıcı", "💵 Temettü", "📰 Haber", "🗺️ Isı haritaları", "🔔 Uyarılar", "🔁 Fon ikame", "🥇 Kategori sıralaması",
+             "🩺 Veri sağlığı", "⚙️ Cache"]
     tabs = st.tabs(adlar)
     fns = [_tab_risk, _tab_dagilim, _tab_rejim, _tab_kurucu, _tab_akis, _tab_vergi, _tab_hisse, _tab_temettu, _tab_haber, _tab_isi,
-           lambda cc: _tab_uyari(cc, alarm_kaydet, alarm_webhook), _tab_cache]
+           lambda cc: _tab_uyari(cc, alarm_kaydet, alarm_webhook), _tab_ikame, _tab_kategori, _tab_saglik, _tab_cache]
     for tab, fn in zip(tabs, fns):
         with tab:
             try:
